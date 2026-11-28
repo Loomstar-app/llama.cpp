@@ -517,19 +517,23 @@ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_pq2_sn(gg
 }
 
 // PTQ1_0 decode, 1 row (kernel_mul_mv_ptq1_0_f32_sn): the trit table, then the per-simdgroup sums
-ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ptq1_sn(ggml_metal_library_t lib, int nr0, int nsg) {
+ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_mul_mv_ptq1_sn(ggml_metal_library_t lib, int nr0, int nr1, int nsg) {
     char base[256];
     char name[256];
-    snprintf(base, 256, "kernel_mul_mv_ptq1_0_f32_sn_r%d", nr0);
+    if (nr1 == 1) {
+        snprintf(base, 256, "kernel_mul_mv_ptq1_0_f32_sn_r%d", nr0);
+    } else {
+        snprintf(base, 256, "kernel_mul_mv_ptq1_0_f32_sn_r%d_c%d", nr0, nr1);
+    }
     snprintf(name, 256, "%s", base);
     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
     if (!res.pipeline) {
         res = ggml_metal_library_compile_pipeline(lib, base, name, nullptr);
     }
     res.nr0  = nr0;
-    res.nr1  = 1;
+    res.nr1  = nr1;
     res.nsg  = nsg;
-    res.smem = 256*sizeof(uint16_t) + (size_t) nr0*nsg*sizeof(float);
+    res.smem = 256*sizeof(uint16_t) + (size_t) nr0*nr1*nsg*sizeof(float);
     return res;
 }
 

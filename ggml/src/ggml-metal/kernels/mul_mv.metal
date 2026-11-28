@@ -1548,7 +1548,7 @@ template [[host_name("kernel_mul_mv_pq2_0_f32_sn_r8_c4")]] kernel mul_mv_pq2_0_s
 // It reads them with three loads and no byte loads (the half-word that holds qs[16+it], and the word at byte 24
 // that holds qh[0], qh[1] and d): byte loads made the weight reads slower than the math.
 // Threadgroups of nr0 rows split K over nsg simdgroups, as kernel_mul_mv_pq2_0_f32_sn.
-template<int nr0>
+template<int nr0, short nr1>
 kernel void kernel_mul_mv_ptq1_0_f32_sn(
         constant ggml_metal_kargs_mul_mv & args,
         device const char * src0,
@@ -1576,8 +1576,6 @@ kernel void kernel_mul_mv_ptq1_0_f32_sn(
     device const char * base = src0 + (uint64_t) first_row*args.nb01;
     const int nrow_valid = args.ne01 - first_row;
 
-    device const float * y = (device const float *) src1;
-
     const short ix = tiisg/8;
     const short it = tiisg%8;
 
@@ -1586,28 +1584,37 @@ kernel void kernel_mul_mv_ptq1_0_f32_sn(
     const ushort mq = (ushort) (3u << (2*nq));
     const float  sq = (float) (1u << (24 - 2*nq));
 
-    // c[2n+k]: element n*16 + 2*it + k (qs[2*it+k]); c[10+n]: element 80 + n*8 + it (qs[16+it]); c[15]: element 120 + it
-    float c[16];
-    float sumf[nr0] = { 0.f };
+    // c[col][2n+k]: element n*16 + 2*it + k (qs[2*it+k]); c[col][10+n]: element 80 + n*8 + it (qs[16+it]);
+    // c[col][15]: element 120 + it. Column col of src1 is read at col*nb11, and dst row col written at col*ne0.
+    float c[nr1][16];
+    float sumy[nr1];
+    float sumf[nr0][nr1];
+    FOR_UNROLL (short row = 0; row < nr0; row++) {
+        FOR_UNROLL (short col = 0; col < nr1; col++) {
+            sumf[row][col] = 0.f;
+        }
+    }
 
     for (int ib = ix + 4*sgitg; ib < nb; ib += 4*nsg) {
-        device const float * yb = y + ib*QK_PTQ1_0;
-        float sumy = 0.f;
+        FOR_UNROLL (short col = 0; col < nr1; col++) {
+            device const float * yb = (device const float *) (src1 + (uint64_t) col*args.nb11) + ib*QK_PTQ1_0;
+            sumy[col] = 0.f;
 
-        FOR_UNROLL (short n = 0; n < 5; n++) {
-            const float s  = (float) (1u << (24 - 2*n));
-            const float v0 = yb[n*16 + 2*it + 0];
-            const float v1 = yb[n*16 + 2*it + 1];
-            const float v2 = yb[80 + n*8 + it];
-            sumy += (v0 + v1) + v2;
-            c[2*n + 0] = v0*s;
-            c[2*n + 1] = v1*s;
-            c[10 + n]  = v2*s;
-        }
-        {
-            const float v = yb[120 + it];
-            sumy += v;
-            c[15] = v*sq;
+            FOR_UNROLL (short n = 0; n < 5; n++) {
+                const float s  = (float) (1u << (24 - 2*n));
+                const float v0 = yb[n*16 + 2*it + 0];
+                const float v1 = yb[n*16 + 2*it + 1];
+                const float v2 = yb[80 + n*8 + it];
+                sumy[col] += (v0 + v1) + v2;
+                c[col][2*n + 0] = v0*s;
+                c[col][2*n + 1] = v1*s;
+                c[col][10 + n]  = v2*s;
+            }
+            {
+                const float v = yb[120 + it];
+                sumy[col] += v;
+                c[col][15] = v*sq;
+            }
         }
 
         const uint ob = (uint) ib*sizeof(block_ptq1_0);
@@ -1621,40 +1628,57 @@ kernel void kernel_mul_mv_ptq1_0_f32_sn(
             const ushort w2  = lut[(b2p >> (8*(it & 1))) & 0xFF];
             const ushort wq  = lut[(qx >> (8*(it & 1))) & 0xFF] & mq;
 
-            float acc = 0.f;
+            // each weight is decoded once and used for every column
+            float acc[nr1];
+            FOR_UNROLL (short col = 0; col < nr1; col++) {
+                acc[col] = 0.f;
+            }
             FOR_UNROLL (short n = 0; n < 5; n++) {
                 const half2 h01 = as_type<half2>(w01 & (0x00030003u << (2*n)));
                 const half  h2  = as_type<half>((ushort) (w2 & (3u << (2*n))));
-                acc = fma((float) h01[0], c[2*n + 0], acc);
-                acc = fma((float) h01[1], c[2*n + 1], acc);
-                acc = fma((float) h2,     c[10 + n],  acc);
+                FOR_UNROLL (short col = 0; col < nr1; col++) {
+                    acc[col] = fma((float) h01[0], c[col][2*n + 0], acc[col]);
+                    acc[col] = fma((float) h01[1], c[col][2*n + 1], acc[col]);
+                    acc[col] = fma((float) h2,     c[col][10 + n],  acc[col]);
+                }
             }
-            acc = fma((float) as_type<half>(wq), c[15], acc);
-
-            sumf[row] += (float) as_type<half>((ushort) (qx >> 16)) * (acc - sumy);
+            const float hq = (float) as_type<half>(wq);
+            const float d  = (float) as_type<half>((ushort) (qx >> 16));
+            FOR_UNROLL (short col = 0; col < nr1; col++) {
+                acc[col] = fma(hq, c[col][15], acc[col]);
+                sumf[row][col] += d * (acc[col] - sumy[col]);
+            }
         }
     }
 
     FOR_UNROLL (short row = 0; row < nr0; row++) {
-        const float t = simd_sum(sumf[row]);
-        if (tiisg == 0) {
-            sums[sgitg*nr0 + row] = t;
+        FOR_UNROLL (short col = 0; col < nr1; col++) {
+            const float t = simd_sum(sumf[row][col]);
+            if (tiisg == 0) {
+                sums[(sgitg*nr1 + col)*nr0 + row] = t;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (sgitg == 0 && tiisg < nr0 && first_row + tiisg < args.ne01) {
-        float t = 0.f;
-        for (short s = 0; s < nsg; s++) {
-            t += sums[s*nr0 + tiisg];
+    if (sgitg == 0 && tiisg < nr0*nr1) {
+        const short row = tiisg%nr0;
+        const short col = tiisg/nr0;
+        if (first_row + row < args.ne01) {
+            float t = 0.f;
+            for (short s = 0; s < nsg; s++) {
+                t += sums[(s*nr1 + col)*nr0 + row];
+            }
+            ((device float *) dst)[(uint64_t) col*args.ne0 + first_row + row] = t;
         }
-        ((device float *) dst)[first_row + tiisg] = t;
     }
 }
 
-typedef decltype(kernel_mul_mv_ptq1_0_f32_sn<8>) mul_mv_ptq1_0_sn_t;
-template [[host_name("kernel_mul_mv_ptq1_0_f32_sn_r4")]] kernel mul_mv_ptq1_0_sn_t kernel_mul_mv_ptq1_0_f32_sn<4>;
-template [[host_name("kernel_mul_mv_ptq1_0_f32_sn_r8")]] kernel mul_mv_ptq1_0_sn_t kernel_mul_mv_ptq1_0_f32_sn<8>;
+typedef decltype(kernel_mul_mv_ptq1_0_f32_sn<8, 1>) mul_mv_ptq1_0_sn_t;
+template [[host_name("kernel_mul_mv_ptq1_0_f32_sn_r4")]]    kernel mul_mv_ptq1_0_sn_t kernel_mul_mv_ptq1_0_f32_sn<4, 1>;
+template [[host_name("kernel_mul_mv_ptq1_0_f32_sn_r8")]]    kernel mul_mv_ptq1_0_sn_t kernel_mul_mv_ptq1_0_f32_sn<8, 1>;
+template [[host_name("kernel_mul_mv_ptq1_0_f32_sn_r4_c2")]] kernel mul_mv_ptq1_0_sn_t kernel_mul_mv_ptq1_0_f32_sn<4, 2>;
+template [[host_name("kernel_mul_mv_ptq1_0_f32_sn_r8_c2")]] kernel mul_mv_ptq1_0_sn_t kernel_mul_mv_ptq1_0_f32_sn<8, 2>;
 
 
 // 2-bit coefficient pre-pass (GGML_METAL_PQ2_COEF, 1..3 rows): the activations are staged once per column as base-4

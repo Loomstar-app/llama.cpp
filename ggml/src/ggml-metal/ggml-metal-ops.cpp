@@ -3156,7 +3156,7 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
-// PQ2_0 at 1-4 src1 columns (decode and speculative verify) and PTQ1_0 at 1 column, weights decoded as fp16
+// PQ2_0 and PTQ1_0 at 1-2 src1 columns (decode and speculative verify), weights decoded as fp16
 // subnormals. Returns 0 when the op does not qualify. GGML_METAL_PQ2_SN=0 / GGML_METAL_PTQ1_SN=0 disable them,
 // GGML_METAL_PQ2_SN_COLS sets the widest PQ2_0 column count (default 2: at 3-4 columns the accumulators spill and
 // the stock kernels are faster, measured M2 Pro), _NR0 / _NSG tune.
@@ -3181,7 +3181,7 @@ static int ggml_metal_op_mul_mat_subn(ggml_metal_op_t ctx, int idx) {
     }
     const int  ncols   = (int) s1->ne[1];
     const bool is_pq2  = pq2_on  && s0->type == GGML_TYPE_PQ2_0  && ncols >= 1 && ncols <= std::min(4, pq2_cols);
-    const bool is_ptq1 = ptq1_on && s0->type == GGML_TYPE_PTQ1_0 && ncols == 1;
+    const bool is_ptq1 = ptq1_on && s0->type == GGML_TYPE_PTQ1_0 && ncols >= 1 && ncols <= 2;
     if (!(is_pq2 || is_ptq1) || s1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
         s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1 ||
         s0->ne[0] % 128 != 0 || s1->nb[0] != sizeof(float) || s0->nb[1] % (is_pq2 ? 2 : 4) != 0 || !ggml_is_contiguous(op)) {
@@ -3202,7 +3202,7 @@ static int ggml_metal_op_mul_mat_subn(ggml_metal_op_t ctx, int idx) {
     }
 
     auto pipeline = is_pq2 ? ggml_metal_library_get_pipeline_mul_mv_pq2_sn (lib, nr0, ncols, nsg)
-                           : ggml_metal_library_get_pipeline_mul_mv_ptq1_sn(lib, nr0, nsg);
+                           : ggml_metal_library_get_pipeline_mul_mv_ptq1_sn(lib, nr0, ncols, nsg);
 
     ggml_metal_kargs_mul_mv args = {};
     args.ne00 = (int32_t) s0->ne[0];
