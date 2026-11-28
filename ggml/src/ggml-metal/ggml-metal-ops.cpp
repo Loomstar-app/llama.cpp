@@ -3163,20 +3163,29 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
 
-    // PQ2_0 decode, 1 row (GGML_METAL_PQ2_SN=0 to disable, _NR0 / _NSG to tune)
+    // PQ2_0 and PTQ1_0 decode, 1 row, weights decoded as fp16 subnormals (GGML_METAL_PQ2_SN=0 / GGML_METAL_PTQ1_SN=0
+    // to disable, _NR0 / _NSG to tune)
     {
-        static const bool sn_on  = !getenv("GGML_METAL_PQ2_SN") || atoi(getenv("GGML_METAL_PQ2_SN")) != 0;
-        static const int  sn_nr0 = getenv("GGML_METAL_PQ2_SN_NR0") ? atoi(getenv("GGML_METAL_PQ2_SN_NR0")) : 8;
-        static const int  sn_nsg = getenv("GGML_METAL_PQ2_SN_NSG") ? atoi(getenv("GGML_METAL_PQ2_SN_NSG")) : 0;
+        static const bool pq2_on   = !getenv("GGML_METAL_PQ2_SN")  || atoi(getenv("GGML_METAL_PQ2_SN"))  != 0;
+        static const int  pq2_nr0  = getenv("GGML_METAL_PQ2_SN_NR0")  ? atoi(getenv("GGML_METAL_PQ2_SN_NR0"))  : 8;
+        static const int  pq2_nsg  = getenv("GGML_METAL_PQ2_SN_NSG")  ? atoi(getenv("GGML_METAL_PQ2_SN_NSG"))  : 0;
+        static const bool ptq1_on  = !getenv("GGML_METAL_PTQ1_SN") || atoi(getenv("GGML_METAL_PTQ1_SN")) != 0;
+        static const int  ptq1_nr0 = getenv("GGML_METAL_PTQ1_SN_NR0") ? atoi(getenv("GGML_METAL_PTQ1_SN_NR0")) : 8;
+        static const int  ptq1_nsg = getenv("GGML_METAL_PTQ1_SN_NSG") ? atoi(getenv("GGML_METAL_PTQ1_SN_NSG")) : 0;
         const ggml_tensor * s0 = op->src[0];
         const ggml_tensor * s1 = op->src[1];
-        if (sn_on && s0->type == GGML_TYPE_PQ2_0 && s1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+        const bool is_pq2  = pq2_on  && s0->type == GGML_TYPE_PQ2_0;
+        const bool is_ptq1 = ptq1_on && s0->type == GGML_TYPE_PTQ1_0;
+        if ((is_pq2 || is_ptq1) && s1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
             s1->ne[1] == 1 && s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
             s0->ne[0] % 128 == 0 && s1->nb[0] == sizeof(float) && s0->nb[1] % 2 == 0 && ggml_is_contiguous(op)) {
-            const int nr0 = sn_nr0 == 4 ? 4 : 8;
-            const int nsg = (sn_nsg >= 1 && sn_nsg <= 8) ? sn_nsg : (s0->ne[0] >= 16384 ? 4 : 2);
+            const int nr0_env = is_pq2 ? pq2_nr0 : ptq1_nr0;
+            const int nsg_env = is_pq2 ? pq2_nsg : ptq1_nsg;
+            const int nr0 = nr0_env == 4 ? 4 : 8;
+            const int nsg = (nsg_env >= 1 && nsg_env <= 8) ? nsg_env : (s0->ne[0] >= 16384 ? 4 : 2);
 
-            auto pipeline = ggml_metal_library_get_pipeline_mul_mv_pq2_sn(lib, nr0, nsg);
+            auto pipeline = is_pq2 ? ggml_metal_library_get_pipeline_mul_mv_pq2_sn (lib, nr0, nsg)
+                                   : ggml_metal_library_get_pipeline_mul_mv_ptq1_sn(lib, nr0, nsg);
 
             ggml_metal_kargs_mul_mv args = {};
             args.ne00 = (int32_t) s0->ne[0];
