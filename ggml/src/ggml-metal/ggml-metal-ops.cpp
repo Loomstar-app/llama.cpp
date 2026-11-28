@@ -3156,58 +3156,81 @@ static int ggml_metal_op_mul_mat_mma(ggml_metal_op_t ctx, int idx) {
     return n_fuse;
 }
 
+// PQ2_0 at 1-4 src1 columns (decode and speculative verify) and PTQ1_0 at 1 column, weights decoded as fp16
+// subnormals. Returns 0 when the op does not qualify. GGML_METAL_PQ2_SN=0 / GGML_METAL_PTQ1_SN=0 disable them,
+// GGML_METAL_PQ2_SN_COLS sets the widest PQ2_0 column count (default 2: at 3-4 columns the accumulators spill and
+// the stock kernels are faster, measured M2 Pro), _NR0 / _NSG tune.
+static int ggml_metal_op_mul_mat_subn(ggml_metal_op_t ctx, int idx) {
+    ggml_tensor * op = ctx->node(idx);
+
+    ggml_metal_library_t lib = ctx->lib;
+    ggml_metal_encoder_t enc = ctx->enc;
+
+    static const bool pq2_on   = !getenv("GGML_METAL_PQ2_SN")  || atoi(getenv("GGML_METAL_PQ2_SN"))  != 0;
+    static const int  pq2_cols = getenv("GGML_METAL_PQ2_SN_COLS") ? atoi(getenv("GGML_METAL_PQ2_SN_COLS")) : 2;
+    static const int  pq2_nr0  = getenv("GGML_METAL_PQ2_SN_NR0")  ? atoi(getenv("GGML_METAL_PQ2_SN_NR0"))  : 0;
+    static const int  pq2_nsg  = getenv("GGML_METAL_PQ2_SN_NSG")  ? atoi(getenv("GGML_METAL_PQ2_SN_NSG"))  : 0;
+    static const bool ptq1_on  = !getenv("GGML_METAL_PTQ1_SN") || atoi(getenv("GGML_METAL_PTQ1_SN")) != 0;
+    static const int  ptq1_nr0 = getenv("GGML_METAL_PTQ1_SN_NR0") ? atoi(getenv("GGML_METAL_PTQ1_SN_NR0")) : 8;
+    static const int  ptq1_nsg = getenv("GGML_METAL_PTQ1_SN_NSG") ? atoi(getenv("GGML_METAL_PTQ1_SN_NSG")) : 0;
+
+    const ggml_tensor * s0 = op->src[0];
+    const ggml_tensor * s1 = op->src[1];
+    if (!s0 || !s1) {
+        return 0;
+    }
+    const int  ncols   = (int) s1->ne[1];
+    const bool is_pq2  = pq2_on  && s0->type == GGML_TYPE_PQ2_0  && ncols >= 1 && ncols <= std::min(4, pq2_cols);
+    const bool is_ptq1 = ptq1_on && s0->type == GGML_TYPE_PTQ1_0 && ncols == 1;
+    if (!(is_pq2 || is_ptq1) || s1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32 ||
+        s0->ne[2] != 1 || s0->ne[3] != 1 || s1->ne[2] != 1 || s1->ne[3] != 1 ||
+        s0->ne[0] % 128 != 0 || s1->nb[0] != sizeof(float) || s0->nb[1] % (is_pq2 ? 2 : 4) != 0 || !ggml_is_contiguous(op)) {
+        return 0;
+    }
+
+    int nr0;
+    int nsg;
+    if (is_pq2) {
+        nr0 = pq2_nr0 == 4 ? 4 : 8;
+        // split K more at 1 column than at 2, where each simdgroup already has twice the math (measured M2 Pro)
+        const int nsg_def = ncols == 1 ? (s0->ne[0] >= 16384 ? 4 : 2) : (s0->ne[0] >= 16384 ? 2 : 1);
+        nsg = pq2_nsg >= 1 && pq2_nsg <= 8 ? pq2_nsg : nsg_def;
+    } else {
+        nr0 = ptq1_nr0 == 4 ? 4 : 8;
+        // enough threadgroups without splitting K from 10240 rows (measured M2 Pro)
+        nsg = ptq1_nsg >= 1 && ptq1_nsg <= 8 ? ptq1_nsg : (s0->ne[1] >= 10240 ? 1 : 2);
+    }
+
+    auto pipeline = is_pq2 ? ggml_metal_library_get_pipeline_mul_mv_pq2_sn (lib, nr0, ncols, nsg)
+                           : ggml_metal_library_get_pipeline_mul_mv_ptq1_sn(lib, nr0, nsg);
+
+    ggml_metal_kargs_mul_mv args = {};
+    args.ne00 = (int32_t) s0->ne[0];
+    args.ne01 = (int32_t) s0->ne[1];
+    args.nb01 = s0->nb[1];
+    args.ne11 = ncols;
+    args.nb11 = s1->nb[1];
+    args.ne0  = (int32_t) op->ne[0];
+    args.ne1  = (int32_t) op->ne[1];
+    args.nr0  = nr0;
+
+    ggml_metal_encoder_set_pipeline(enc, pipeline);
+    ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s0), 1);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s1), 2);
+    ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
+    ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+    ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((s0->ne[1] + nr0 - 1)/nr0), 1, 1, 32, nsg, 1);
+
+    return 1;
+}
+
 // the generic mat-vec kernel, or its 2-row Q4_0 variant if nc
 static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
     ggml_tensor * op = ctx->node(idx);
 
     ggml_metal_library_t lib = ctx->lib;
     ggml_metal_encoder_t enc = ctx->enc;
-
-    // PQ2_0 and PTQ1_0 decode, 1 row, weights decoded as fp16 subnormals (GGML_METAL_PQ2_SN=0 / GGML_METAL_PTQ1_SN=0
-    // to disable, _NR0 / _NSG to tune)
-    {
-        static const bool pq2_on   = !getenv("GGML_METAL_PQ2_SN")  || atoi(getenv("GGML_METAL_PQ2_SN"))  != 0;
-        static const int  pq2_nr0  = getenv("GGML_METAL_PQ2_SN_NR0")  ? atoi(getenv("GGML_METAL_PQ2_SN_NR0"))  : 8;
-        static const int  pq2_nsg  = getenv("GGML_METAL_PQ2_SN_NSG")  ? atoi(getenv("GGML_METAL_PQ2_SN_NSG"))  : 0;
-        static const bool ptq1_on  = !getenv("GGML_METAL_PTQ1_SN") || atoi(getenv("GGML_METAL_PTQ1_SN")) != 0;
-        static const int  ptq1_nr0 = getenv("GGML_METAL_PTQ1_SN_NR0") ? atoi(getenv("GGML_METAL_PTQ1_SN_NR0")) : 8;
-        static const int  ptq1_nsg = getenv("GGML_METAL_PTQ1_SN_NSG") ? atoi(getenv("GGML_METAL_PTQ1_SN_NSG")) : 0;
-        const ggml_tensor * s0 = op->src[0];
-        const ggml_tensor * s1 = op->src[1];
-        const bool is_pq2  = pq2_on  && s0->type == GGML_TYPE_PQ2_0;
-        const bool is_ptq1 = ptq1_on && s0->type == GGML_TYPE_PTQ1_0;
-        if ((is_pq2 || is_ptq1) && s1->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
-            s1->ne[1] == 1 && s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
-            s0->ne[0] % 128 == 0 && s1->nb[0] == sizeof(float) && s0->nb[1] % 2 == 0 && ggml_is_contiguous(op)) {
-            const int nr0_env = is_pq2 ? pq2_nr0 : ptq1_nr0;
-            const int nsg_env = is_pq2 ? pq2_nsg : ptq1_nsg;
-            const int nr0 = nr0_env == 4 ? 4 : 8;
-            // PTQ1_0 has enough threadgroups without splitting K from 10240 rows (measured M2 Pro)
-            const int nsg_def = is_pq2 ? (s0->ne[0] >= 16384 ? 4 : 2) : (s0->ne[1] >= 10240 ? 1 : 2);
-            const int nsg = (nsg_env >= 1 && nsg_env <= 8) ? nsg_env : nsg_def;
-
-            auto pipeline = is_pq2 ? ggml_metal_library_get_pipeline_mul_mv_pq2_sn (lib, nr0, nsg)
-                                   : ggml_metal_library_get_pipeline_mul_mv_ptq1_sn(lib, nr0, nsg);
-
-            ggml_metal_kargs_mul_mv args = {};
-            args.ne00 = (int32_t) s0->ne[0];
-            args.ne01 = (int32_t) s0->ne[1];
-            args.nb01 = s0->nb[1];
-            args.ne0  = (int32_t) op->ne[0];
-            args.ne1  = (int32_t) op->ne[1];
-            args.nr0  = nr0;
-
-            ggml_metal_encoder_set_pipeline(enc, pipeline);
-            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
-            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s0), 1);
-            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(s1), 2);
-            ggml_metal_encoder_set_buffer  (enc, ggml_metal_get_buffer_id(op), 3);
-            ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
-            ggml_metal_encoder_dispatch_threadgroups(enc, (int) ((s0->ne[1] + nr0 - 1)/nr0), 1, 1, 32, nsg, 1);
-
-            return 1;
-        }
-    }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
     GGML_TENSOR_LOCALS(uint64_t, nb0, op->src[0], nb);
@@ -3278,6 +3301,10 @@ int ggml_metal_op_mul_mat(ggml_metal_op_t ctx, int idx) {
 
     if (ggml_metal_op_mul_mat_use_fwht(op, props_dev->max_theadgroup_memory_size)) {
         return ggml_metal_op_fwht(ctx, idx);
+    }
+
+    if (const int n = ggml_metal_op_mul_mat_subn(ctx, idx)) {
+        return n;
     }
 
     GGML_TENSOR_LOCALS( int32_t, ne0, op->src[0], ne);
