@@ -1511,6 +1511,8 @@ template [[host_name("kernel_mul_mv_pq2_0_f32_sn_r8")]]  kernel mul_mv_pq2_0_sn_
 // and a floor per trit before the fma. The activations are scaled by 2^(24-2n) once per block and reused by every row.
 // The table is copied to threadgroup memory once per threadgroup. Thread it of the 8 that cover a block owns the
 // same bytes as in kernel_mul_mv_ptq1_0_f32_impl: qs[2*it], qs[2*it+1], qs[16+it] and trit it>>1 of qh[it&1].
+// It reads them with three loads and no byte loads (the half-word that holds qs[16+it], and the word at byte 24
+// that holds qh[0], qh[1] and d): byte loads made the weight reads slower than the math.
 // Threadgroups of nr0 rows split K over nsg simdgroups, as kernel_mul_mv_pq2_0_f32_sn.
 template<int nr0>
 kernel void kernel_mul_mv_ptq1_0_f32_sn(
@@ -1576,12 +1578,14 @@ kernel void kernel_mul_mv_ptq1_0_f32_sn(
 
         const uint ob = (uint) ib*sizeof(block_ptq1_0);
         FOR_UNROLL (short row = 0; row < nr0; row++) {
-            device const block_ptq1_0 * xb = (device const block_ptq1_0 *) (base + ((uint) min((int) row, nrow_valid - 1)*rowb + ob));
+            device const char * pb = base + ((uint) min((int) row, nrow_valid - 1)*rowb + ob);
 
-            const ushort b01 = *((device const ushort *) (xb->qs + 2*it));
+            const ushort b01 = *((device const ushort *) (pb + 2*it));
+            const ushort b2p = *((device const ushort *) (pb + 16 + 2*(it >> 1)));
+            const uint   qx  = *((device const uint   *) (pb + 24));   // qh[0], qh[1], d
             const uint   w01 = (uint) lut[b01 & 0xFF] | ((uint) lut[b01 >> 8] << 16);
-            const ushort w2  = lut[xb->qs[16 + it]];
-            const ushort wq  = lut[xb->qh[it & 1]] & mq;
+            const ushort w2  = lut[(b2p >> (8*(it & 1))) & 0xFF];
+            const ushort wq  = lut[(qx >> (8*(it & 1))) & 0xFF] & mq;
 
             float acc = 0.f;
             FOR_UNROLL (short n = 0; n < 5; n++) {
@@ -1593,7 +1597,7 @@ kernel void kernel_mul_mv_ptq1_0_f32_sn(
             }
             acc = fma((float) as_type<half>(wq), c[15], acc);
 
-            sumf[row] += (float) xb->d * (acc - sumy);
+            sumf[row] += (float) as_type<half>((ushort) (qx >> 16)) * (acc - sumy);
         }
     }
 

@@ -3182,7 +3182,9 @@ static int ggml_metal_op_mul_mat_mv(ggml_metal_op_t ctx, int idx) {
             const int nr0_env = is_pq2 ? pq2_nr0 : ptq1_nr0;
             const int nsg_env = is_pq2 ? pq2_nsg : ptq1_nsg;
             const int nr0 = nr0_env == 4 ? 4 : 8;
-            const int nsg = (nsg_env >= 1 && nsg_env <= 8) ? nsg_env : (s0->ne[0] >= 16384 ? 4 : 2);
+            // PTQ1_0 has enough threadgroups without splitting K from 10240 rows (measured M2 Pro)
+            const int nsg_def = is_pq2 ? (s0->ne[0] >= 16384 ? 4 : 2) : (s0->ne[1] >= 10240 ? 1 : 2);
+            const int nsg = (nsg_env >= 1 && nsg_env <= 8) ? nsg_env : nsg_def;
 
             auto pipeline = is_pq2 ? ggml_metal_library_get_pipeline_mul_mv_pq2_sn (lib, nr0, nsg)
                                    : ggml_metal_library_get_pipeline_mul_mv_ptq1_sn(lib, nr0, nsg);
